@@ -57,7 +57,7 @@ We **do not** market-buy at 96¢. We **rest a passive BUY limit on the bid**, ca
 ### Order lifecycle
 ```
 IDLE → decided side detected → rest bid (post-only, GTD with expiry)
-  → re-check every 3s → price drift? cancel+resubmit
+  → re-check every 1s → price drift? cancel+resubmit
   → fill detected from the CLOB order status → ENTERED (hold to expiry)
   → 15s no-new-entry → 10s cancel resting → CUTOFF
   → market rollover → cancel each known order ID → carry held-position exposure
@@ -67,10 +67,11 @@ IDLE → decided side detected → rest bid (post-only, GTD with expiry)
 1. **Dry run default** — `DRY_RUN=true` unless explicitly disabled. No orders sent.
 2. **Post-only** — every order is `post_only=True`; never crosses the spread.
 3. **Price cap** — never bids above `MAX_BUY_PRICE` (default 95¢).
-4. **Exposure cap** — resting plus filled notional ≤ `MAX_TOTAL_EXPOSURE_USD` (default $5), carried across market windows. Filled-position reserves are not released during the session because authoritative settlement accounting is not implemented; after a fill this can stop further entries.
+4. **Exposure cap** — resting plus filled notional ≤ `MAX_TOTAL_EXPOSURE_USD` (default $5), carried across market windows. A filled position stays reserved until authoritative inventory reconciliation proves the collateral is available again; this intentionally can stop further entries.
 5. **Timeout-assumed-live** — if a POST times out, treat as potentially live and block duplicates.
 6. **Cancel-and-confirm** — only release a reservation after the unified SDK confirms the exact order ID was canceled and the order status is terminal; `NOT_FOUND` remains unresolved.
 7. **One entry per market** — `entered` flag prevents re-entry.
+8. **Order lifetime is a live blocker** — Polymarket applies a 60-second GTD security threshold, so an order intended to expire at market close must encode an expiration timestamp 60 seconds after close. The pinned SDK requires that timestamp to be at least 180 seconds ahead, and the bot reserves another 30 seconds of headroom. That requires posting with at least 150 seconds remaining, but this strategy only enters in the final 60 seconds. The bot refuses live orders rather than allowing them to survive the market close. The API-key heartbeat is only a best-effort cancel-all backstop and does not replace a verified order-lifetime design.
 
 ---
 
@@ -82,7 +83,7 @@ poly/
 ├── nice_funcs.py           # calculate_shares, get_token_id
 ├── backtest/
 │   ├── backtest.py         # recorded-CLOB replay engine (queue-aware)
-│   ├── backtest_rigorous.py# 12-gate qualification harness
+│   ├── backtest_rigorous.py# qualification harness with independent OOS gate
 │   ├── real_data.py        # Binance kline + BS book model (model-based)
 │   └── sniper_backtest.py  # Strike-Cross + 95c sniper (model-based)
 ├── requirements.txt
@@ -128,20 +129,46 @@ Strategy constants in `5min_95_bid_sniper.py`:
 | `ORDER_UPDATE_INTERVAL` | `1` | Re-check cadence (seconds) |
 | `SIGNATURE_TYPE` | `2` | Must match the funded wallet; default is the configured AUG14 Safe wallet |
 | `MAX_TOTAL_EXPOSURE_USD` | `5.0` | Global resting plus filled exposure cap |
-| `MAX_SESSION_LOSS_USD` | `8.0` | Dry-run loss limit; stops the session and cancels resting orders |
+| `MAX_SESSION_LOSS_USD` | `8.0` | Session loss ceiling; remaining loss capacity also caps resting and filled exposure |
 | `MAX_POSITION_LOSS_USD` | `4.50` | Marked-loss alert/halt for new entries; does not exit held positions |
+
+## Recorded-data qualification
+
+The recorder writes local receive time separately from the exchange event time. Replay only credits a maker fill when a fresh SELL print occurred after the simulated order became live. It also applies one shared bankroll and the configured global exposure ceiling across overlapping crypto markets.
+
+By default, replay uses only windows marked `qualified` by the recorder. A window qualifies only when all requested markets were discovered and resolved, no rows were dropped, no WebSocket reconnect occurred during the strategy's final 60-second entry window, and at least 90% of trade prints have usable timestamps after CLOB server-clock calibration. The recorder stores both the raw source time and the corrected local-clock time, plus the calibration offset and uncertainty. Freshness includes the uncertainty bound and requires that a print could not be more than five seconds old; simulated fills additionally require the print to be certainly later than order-live time. The report lists excluded windows. This intentionally makes stale or incomplete data reduce the sample instead of silently producing optimistic fills.
+
+Capture a training period and a later, separate out-of-sample period (allow up to 20 GB for each 14-day file; actual size depends on event volume):
+
+```powershell
+# Record the training period first.
+.\.venv\Scripts\python.exe poly5m\ws_collector.py --out data\market_data_train.jsonl --duration 1209600 --drain 600 --max-mb 20000
+# After training finishes, record a later holdout period with no parameter tuning.
+.\.venv\Scripts\python.exe poly5m\ws_collector.py --out data\market_data_oos.jsonl --duration 1209600 --drain 600 --max-mb 20000
+```
+
+Use `market_data_train.jsonl` for training/threshold investigation, then record
+`market_data_oos.jsonl` later without tuning on it. The evaluator rejects the
+same file, overlapping windows, and OOS data that is not strictly later:
+
+```powershell
+.\.venv\Scripts\python.exe poly5m\ws_collector.py --verify data\market_data_train.jsonl
+.\.venv\Scripts\python.exe poly5m\ws_collector.py --verify data\market_data_oos.jsonl
+.\.venv\Scripts\python.exe backtest\backtest_rigorous.py --input data\market_data_train.jsonl --oos-input data\market_data_oos.jsonl --days 14
+```
 
 ---
 
 ## 🚀 Run
 
 ```powershell
-python -m pip install -r requirements.txt
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Copy-Item .env.example .env   # then edit .env
-python .\5min_95_bid_sniper.py
+.\.venv\Scripts\python.exe .\5min_95_bid_sniper.py
 ```
 
-Press `Ctrl+C` to stop. Unfilled orders are cancelled on exit. Dashboard shows per-coin books, phase, session stats, recent events.
+Use the same `.venv` Python for every command; installing dependencies into a different global Python will not make them available to this bot. Press `Ctrl+C` to stop. In dry-run, simulated orders are canceled in memory. The dashboard shows per-coin books, phase, session stats, recent events, and a `SOURCE CHANGED - RESTART TO LOAD` warning if the sniper or a local safety module changes while it is running. Restarting a dry-run process clears its memory-only orders and counters.
 
 ---
 
@@ -161,7 +188,7 @@ python .\backtest\backtest_rigorous.py --input .\data\market_data.jsonl --days 3
   than the ~90 GB the raw tape would be. Use `--bucket 2.0` or `--max-mb` to trade
   resolution for size.
 - Queue-aware fills, latency, cancel-confirm, fees, slippage.
-- 12 qualification gates: walk-forward, block sign-flip, bootstrap CI, placebo, stress, kill-switch, plateau, etc.
+- Qualification gates cover sample size, independent OOS results, walk-forward, block sign-flip, bootstrap CI, placebo, stress, drawdown, fill-rate sensitivity, and parameter stability.
 
 ### B. Model-based (Binance + Black-Scholes, indicative only)
 ```powershell
@@ -173,34 +200,16 @@ Fast, but uses Binance TWAP settlement and synthetic books — **not** real Poly
 
 ## 🛡️ Safety & qualification gates
 
-**Live mode is locked in code.** `DRY_RUN=false` exits before account actions because the bot still lacks durable, authoritative accounting that joins every partial fill, fee, and official market settlement to the session-loss guard. Dry-run monitors live books and manages simulated orders in memory, but does not claim fills or settlement PnL from quote touches. No backtest result currently qualifies this implementation for live trading.
+**Live mode is locked in code.** `DRY_RUN=false` exits before account actions. Durable order/trade/resolution accounting and fail-closed reconciliation code exist, but they have not been verified end to end against an authenticated production account, crash recovery, and actual settlement timing. Dry-run monitors public books and trades and manages simulated orders in memory; simulated fills remain estimates and do not prove exchange execution. No recorded out-of-sample result currently qualifies this implementation for live trading.
 
 Backtest gates are necessary but not sufficient for live use. The backtest report is a dataset-level result only; it cannot certify the live bot or unlock live order placement. The live lock also requires verified account reconciliation, durable fill/fee/settlement accounting, and enforced loss limits.
 
-A strategy is considered for further evaluation only if **all** gates pass:
-
-| # | Gate | Threshold |
-|---|---|---|
-| 1 | Positive net PnL in ≥3/4 OOS windows | ≥3 |
-| 2 | Block sign-flip p-value | < 0.05 |
-| 3 | Lead rate < 50% **or** (WR > 54% & counter-lead WR ≥ 50%) | pass |
-| 4 | Inverted (placebo) WR | < 40% |
-| 5 | Stress (slip×2, +25bp, latency+500ms, fills −20%) net PnL | > 0 |
-| 6 | Max drawdown on $10 bankroll | ≤ $6 |
-| 7 | Parameter plateau (0.70–0.95 profitable) | ≥ 4 of 6 |
-| 8 | Fill rate 50% still profitable | > 0 |
-| 9 | Cross-strategy overlap | < 30% |
-| A | Bootstrap CI lower bound > 95% breakeven | pass |
-| B | Max lose streak | ≤ 3 |
-| C | Walk-forward decay | ≤ 25% |
-
-**Red flags (auto-fail):** 100% lead rate with ~50% continuation WR; inverted WR ≥ base WR; slippage 2× printing identical PnL; decay > 25%; MaxDD > kill-switch.
-
+Use the exact qualification criteria maintained in [`backtesting.md`](backtesting.md). Keep that document aligned with the qualification harness; missing or insufficient evidence is never a pass.
 ---
 
 ## Historical backtest figures
 
-Older versions of this README listed a 30-day result of 98.54% win rate and `PASS / READY`. Those figures are unverified and must not be used as evidence that this bot or its current filters are profitable. The live filters, paper-fill behavior, and historical backtest assumptions are not equivalent. The current dry-run deliberately does not score quote touches as fills or infer settlement from cached books. A defensible result requires recorded trade prints, queue-aware fills, and the official resolved outcome for each market.
+Older versions of this README listed a 30-day result of 98.54% win rate and `PASS / READY`. Those figures are unverified and must not be used as evidence that this bot or its current filters are profitable. The live filters, paper-fill behavior, and historical backtest assumptions are not equivalent. In dry-run, an order is eligible to fill only while the public trade stream is connected, after a timestamped SELL print arrives at or below the bid and the estimated visible queue has cleared. The default model waits 250 ms after simulated submission and also includes the CLOB clock calibration uncertainty before accepting a print as subsequent to the order. It ignores prints that cannot be shown fresh within five seconds. Missing or stale timestamps are ignored; a stream gap marks resting paper orders unknown and halts entries. This remains an approximation: public trade prints do not reveal the bot's exact queue position or prove a fill. Dry-run scores a held paper position only after Gamma returns a closed market with a one-hot binary outcome; cached books never create a settlement result. Simulated collateral is released only after that result is verified. A defensible performance result requires recorded CLOB data, conservative queue-aware execution, and official resolved outcomes for each market.
 
 ---
 

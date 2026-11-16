@@ -32,9 +32,9 @@ Design notes
   window is already subscribing.
 * Socket reads never touch the disk: rows go through a bounded queue to a
   single writer task. Dropped rows are counted and reported.
-* ``received_ms`` is the exchange timestamp when the event carries a sane one,
-  so replay decisions use market time rather than local network jitter.
-  ``local_ms`` sits next to it so the choice stays auditable.
+* ``received_ms`` and ``local_ms`` are local receipt time, which is when the bot
+  could act on the update. ``source_exchange_ms`` preserves the raw CLOB time;
+  ``exchange_ms`` is calibrated into the local clock for replay ordering.
 * The file is fsynced at every window boundary.
 
 Usage
@@ -60,8 +60,12 @@ import requests
 from websockets.asyncio.client import connect
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from poly5m.clock_sync import ServerClockSync
 
 MARKET_SECONDS = 300
+ENTRY_WINDOW_SEC = 60
 MARKET_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 GAMMA_MARKETS = "https://gamma-api.polymarket.com/markets"
 BINANCE_KLINES = "https://api.binance.com/api/v3/klines"
@@ -98,12 +102,14 @@ def _to_ms(value) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return int(value)
+        stamp = int(value)
+        return stamp * 1000 if stamp < 100_000_000_000 else stamp
     text = str(value).strip()
     if not text:
         return None
     if text.isdigit():
-        return int(text)
+        stamp = int(text)
+        return stamp * 1000 if stamp < 100_000_000_000 else stamp
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
@@ -118,9 +124,7 @@ def event_time_ms(event: dict, local_ms: int) -> tuple[int, int | None]:
     if stamp is None:
         return local_ms, None
     skew = stamp - local_ms
-    if abs(skew) > CLOCK_SANITY_MS:
-        return local_ms, skew
-    return stamp, skew
+    return local_ms, skew
 
 
 def _json_list(value) -> list:
@@ -301,11 +305,12 @@ class BookState:
                 "kind": "polymarket_event",
                 "market_slug": slug,
                 "received_ms": stamp_ms,
-                "local_ms": now_ms(),
+                "exchange_ms": None,
+                "local_ms": stamp_ms,
                 "event": {
                     "event_type": "book",
                     "asset_id": token,
-                    "timestamp": str(stamp_ms),
+                    "timestamp": None,
                     "bids": [{"price": f"{p:.3f}", "size": f"{s:.2f}"} for p, s in bids],
                     "asks": [{"price": f"{p:.3f}", "size": f"{s:.2f}"} for p, s in asks],
                     "filtered": True,
@@ -417,22 +422,31 @@ class WindowCounters:
         self.books = 0
         self.changes = 0
         self.trades = 0
+        self.fresh_trades = 0
+        self.stale_trades = 0
+        self.missing_trade_timestamps = 0
+        self.uncalibrated_trade_timestamps = 0
         self.resolutions = 0
         self.skipped = 0
         self.duplicates = 0
         self.unknown = 0
         self.max_skew = 0
         self.reconnects = 0
+        self.in_market_reconnects = 0
+        self.entry_window_reconnects = 0
+
+    def note_reconnect(self, event_time: float, window_ts: int) -> None:
+        self.reconnects += 1
+        if event_time < window_ts + MARKET_SECONDS:
+            self.in_market_reconnects += 1
+            if event_time >= window_ts + MARKET_SECONDS - ENTRY_WINDOW_SEC:
+                self.entry_window_reconnects += 1
 
 
 def _handle_message(raw: str, slug_by_token: dict[str, str], sink: RowSink,
                     books: BookState, counters: WindowCounters,
-                    deduper: TradeDeduper, resolved: set[str]) -> None:
-    if '"price_change"' in raw and not (
-        '"0.8' in raw or '"0.9' in raw or '"0.0' in raw
-        or '"0.1' in raw or '"1.0' in raw
-    ):
-        return
+                    deduper: TradeDeduper, resolved: set[str],
+                    clock_sync: ServerClockSync | None = None) -> None:
     try:
         payload = json.loads(raw)
     except ValueError:
@@ -441,18 +455,46 @@ def _handle_message(raw: str, slug_by_token: dict[str, str], sink: RowSink,
     for event in events:
         if not isinstance(event, dict):
             continue
-        event_type = str(event.get("event_type") or "")
+        body = event.get("payload") if isinstance(event.get("payload"), dict) else event
+        event_type = str(event.get("event_type") or body.get("event_type")
+                         or body.get("type") or event.get("type") or "")
         if not event_type:
             continue
+        if event_type == "price_change":
+            books.apply_changes(body.get("price_changes") or body.get("priceChanges"))
+            counters.changes += 1
+            continue
+        if event_type == "best_bid_ask":
+            counters.skipped += 1
+            continue
+        if event_type == "book":
+            token = str(body.get("asset_id") or body.get("assetId") or "")
+            if token in slug_by_token:
+                books.apply_book(token, body.get("bids"), body.get("asks"))
+                counters.books += 1
+            else:
+                counters.unknown += 1
+            continue
         local = now_ms()
-        stamp, skew = event_time_ms(event, local)
+        stamp, skew = event_time_ms(body, local)
+        source_exchange_ms = _to_ms(body.get("timestamp"))
+        clock_snapshot = clock_sync.snapshot(local) if clock_sync else None
+        exchange_ms = (
+            int(source_exchange_ms - clock_snapshot.offset_ms)
+            if clock_sync and source_exchange_ms is not None and clock_snapshot
+            else None
+        )
         if skew is not None:
+            if exchange_ms is not None:
+                skew = exchange_ms - local
             counters.max_skew = max(counters.max_skew, abs(skew))
 
-        candidates = [str(event.get("asset_id") or "")]
-        candidates += [str(token) for token in event.get("assets_ids") or []]
-        candidates.append(str(event.get("winning_asset_id") or ""))
-        for change in event.get("price_changes") or event.get("priceChanges") or []:
+        candidates = [str(body.get("asset_id") or body.get("assetId") or "")]
+        candidates += [str(token) for token in (
+            body.get("assets_ids") or body.get("assetsIds") or []
+        )]
+        candidates.append(str(body.get("winning_asset_id") or body.get("winningAssetId") or ""))
+        for change in body.get("price_changes") or body.get("priceChanges") or []:
             if isinstance(change, dict):
                 candidates.append(str(change.get("asset_id") or change.get("assetId") or ""))
         token = next((t for t in candidates if t in slug_by_token), None)
@@ -461,36 +503,42 @@ def _handle_message(raw: str, slug_by_token: dict[str, str], sink: RowSink,
             continue
         slug = slug_by_token[token]
 
-        if event_type == "book":
-            books.apply_book(token, event.get("bids"), event.get("asks"))
-            counters.books += 1
-            continue
-        if event_type == "price_change":
-            books.apply_changes(event.get("price_changes") or event.get("priceChanges"))
-            counters.changes += 1
-            continue
-        if event_type == "best_bid_ask":
-            counters.skipped += 1
-            continue
         if event_type == "last_trade_price":
-            key = (event.get("transaction_hash"), event.get("price"),
-                   event.get("size"), event.get("side"), stamp)
+            key = (body.get("transaction_hash") or body.get("transactionHash"),
+                   body.get("price"), body.get("size"), body.get("side"), exchange_ms or stamp)
             if deduper.seen(key):
                 counters.duplicates += 1
                 continue
             counters.trades += 1
+            age_ms = local - exchange_ms if exchange_ms is not None else None
+            if age_ms is None:
+                if source_exchange_ms is None:
+                    counters.missing_trade_timestamps += 1
+                else:
+                    counters.uncalibrated_trade_timestamps += 1
+            elif (clock_snapshot is not None
+                  and age_ms >= -clock_snapshot.uncertainty_ms
+                  and age_ms + clock_snapshot.uncertainty_ms <= 5000):
+                counters.fresh_trades += 1
+            else:
+                counters.stale_trades += 1
         elif event_type == "market_resolved":
             resolved.add(slug)
             counters.resolutions += 1
-            winner = event.get("winning_outcome")
+            winner = body.get("winning_outcome") or body.get("winningOutcome")
             if not winner:
-                winner = str(event.get("winning_asset_id") or "")[:12] + "..."
+                winner = str(body.get("winning_asset_id") or body.get("winningAssetId") or "")[:12] + "..."
             print(f"[ws] {slug} resolved -> {winner}", flush=True)
 
         sink.offer({
             "kind": "polymarket_event",
             "market_slug": slug,
             "received_ms": stamp,
+            "exchange_ms": exchange_ms,
+            "source_exchange_ms": source_exchange_ms,
+            "clock_offset_ms": clock_snapshot.offset_ms if clock_snapshot else None,
+            "clock_uncertainty_ms": clock_snapshot.uncertainty_ms if clock_snapshot else None,
+            "clock_synced": clock_snapshot is not None,
             "local_ms": local,
             "event": event,
         })
@@ -508,11 +556,12 @@ async def _pinger(ws) -> None:
 
 
 async def _stream(tokens, slug_by_token, sink, books, counters, resolved,
-                  deadline, window_ts):
+                  deadline, window_ts, clock_sync=None):
     slugs = set(slug_by_token.values())
     deduper = TradeDeduper()
     attempt = 0
     next_progress = time.time() + PROGRESS_EVERY_SEC
+    next_book_flush = 0.0
     while time.time() < deadline and len(resolved) < len(slugs):
         try:
             async with connect(MARKET_WS, ping_interval=None,
@@ -532,8 +581,11 @@ async def _stream(tokens, slug_by_token, sink, books, counters, resolved,
                         if raw.strip() == "PONG":
                             continue
                         _handle_message(raw, slug_by_token, sink, books,
-                                        counters, deduper, resolved)
-                        books.flush_due(sink, now_ms())
+                                        counters, deduper, resolved, clock_sync)
+                        monotonic_now = time.monotonic()
+                        if monotonic_now >= next_book_flush:
+                            books.flush(sink, now_ms())
+                            next_book_flush = monotonic_now + books.bucket_ms / 1000.0
                         if time.time() >= next_progress:
                             next_progress = time.time() + PROGRESS_EVERY_SEC
                             left = window_ts + MARKET_SECONDS - time.time()
@@ -549,7 +601,7 @@ async def _stream(tokens, slug_by_token, sink, books, counters, resolved,
         except Exception as exc:
             if time.time() >= deadline or len(resolved) >= len(slugs):
                 break
-            counters.reconnects += 1
+            counters.note_reconnect(time.time(), window_ts)
             delay = RECONNECT_BACKOFF[min(attempt, len(RECONNECT_BACKOFF) - 1)]
             attempt += 1
             print(f"[ws] {window_ts} reconnect in {delay:.0f}s "
@@ -597,17 +649,19 @@ async def _backfill_resolution(markets, resolved, sink, counters):
             if not winner_token:
                 continue
             market = pending.pop(slug)
+            stamp = now_ms()
             sink.offer({
                 "kind": "polymarket_event",
                 "market_slug": slug,
-                "received_ms": now_ms(),
-                "local_ms": now_ms(),
+                "received_ms": stamp,
+                "exchange_ms": None,
+                "local_ms": stamp,
                 "event": {
                     "event_type": "market_resolved",
                     "market": market.get("condition_id"),
                     "assets_ids": list(market["asset_ids"].values()),
                     "winning_asset_id": winner_token,
-                    "timestamp": str(now_ms()),
+                    "timestamp": None,
                     "source": "gamma_backfill",
                 },
             })
@@ -621,11 +675,12 @@ async def _backfill_resolution(markets, resolved, sink, counters):
               flush=True)
 
 
-async def record_window(window_ts, symbols, sink, bucket_sec):
+async def record_window(window_ts, symbols, sink, bucket_sec, clock_sync=None):
     started = time.time()
     session = requests.Session()
     counters = WindowCounters()
     books = BookState(bucket_sec=bucket_sec)
+    dropped_at_start = sink.dropped
     try:
         markets = await asyncio.to_thread(discover_window, window_ts, symbols, session)
         if not markets:
@@ -640,13 +695,55 @@ async def record_window(window_ts, symbols, sink, bucket_sec):
                 slug_by_token[str(token)] = market["slug"]
         books.set_slugs(slug_by_token)
 
-        resolved = set()
         deadline = window_ts + MARKET_SECONDS + RESOLUTION_GRACE_SEC
+        # Subscribe once per window. Five parallel market sockets caused
+        # connection bursts, avoidable resets, and made every affected window
+        # ineligible under the recorder's no-in-market-reconnect rule.
+        resolved: set[str] = set()
         await _stream(list(slug_by_token), slug_by_token, sink, books, counters,
-                      resolved, deadline, window_ts)
+                      resolved, deadline, window_ts, clock_sync)
         books.flush(sink, now_ms())
         if len(resolved) < len(by_slug):
             await _backfill_resolution(by_slug, resolved, sink, counters)
+
+        dropped_rows = max(0, sink.dropped - dropped_at_start)
+        quality = {
+            "kind": "window_quality",
+            "window_start_ms": window_ts * 1000,
+            "markets_seen": len(markets),
+            "markets_expected": len(symbols),
+            "resolved_markets": len(resolved),
+            "reconnects": counters.reconnects,
+            "in_market_reconnects": counters.in_market_reconnects,
+            "entry_window_reconnects": counters.entry_window_reconnects,
+            "trade_prints": counters.trades,
+            "fresh_trade_prints": counters.fresh_trades,
+            "stale_trade_prints": counters.stale_trades,
+            "missing_trade_timestamps": counters.missing_trade_timestamps,
+            "uncalibrated_trade_timestamps": counters.uncalibrated_trade_timestamps,
+            "fresh_trade_ratio": (
+                counters.fresh_trades / counters.trades if counters.trades else 0.0
+            ),
+            "max_source_timestamp_skew_ms": counters.max_skew,
+            "clock_synced": bool(clock_sync and clock_sync.snapshot()),
+            "clock_offset_ms": (clock_sync.snapshot().offset_ms
+                                if clock_sync and clock_sync.snapshot() else None),
+            "clock_uncertainty_ms": (clock_sync.snapshot().uncertainty_ms
+                                     if clock_sync and clock_sync.snapshot() else None),
+            "dropped_rows": dropped_rows,
+        }
+        quality["qualified"] = (
+            quality["markets_seen"] == quality["markets_expected"]
+            and quality["resolved_markets"] == quality["markets_expected"]
+            and quality["entry_window_reconnects"] == 0
+            and quality["dropped_rows"] == 0
+            and quality["fresh_trade_ratio"] >= 0.90
+            and quality["trade_prints"] > 0
+            and quality["clock_synced"]
+            and quality["uncalibrated_trade_timestamps"] == 0
+        )
+        sink.offer(quality)
+        await sink.drain()
         sink.writer.sync()
 
         print(f"[window] {window_ts} done in {time.time() - started:.0f}s "
@@ -655,10 +752,13 @@ async def record_window(window_ts, symbols, sink, bucket_sec):
               f"resolved={len(resolved)}/{len(by_slug)} "
               f"dups={counters.duplicates} unknown={counters.unknown} "
               f"skipped={counters.skipped} reconnects={counters.reconnects} "
-              f"max_skew={counters.max_skew}ms dropped={sink.dropped}", flush=True)
+              f"entry_reconnects={counters.entry_window_reconnects} "
+              f"fresh_trades={counters.fresh_trades}/{counters.trades} "
+              f"max_skew={counters.max_skew}ms dropped={dropped_rows} "
+              f"qualified={quality['qualified']}", flush=True)
         if counters.max_skew > HOST_SKEW_WARN_MS:
-            print(f"[clock] WARNING: local clock differs from exchange by "
-                  f"{counters.max_skew}ms; replay cutoffs will be off", flush=True)
+            print(f"[clock] WARNING: event source timestamps differ from local receipt by "
+                  f"{counters.max_skew}ms; inspect trade-feed lag before replay", flush=True)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -732,6 +832,14 @@ async def _run(out, symbols, duration, drain, bucket_sec, max_mb):
     writer.limit_bytes = int(max_mb * 1e6) if max_mb else 0
     sink = RowSink(writer)
     sink_task = asyncio.create_task(sink.run())
+    clock_sync = ServerClockSync()
+    try:
+        snapshot = await asyncio.to_thread(clock_sync.sync)
+        print(f"[clock] CLOB offset={snapshot.offset_ms:+d}ms "
+              f"uncertainty=±{snapshot.uncertainty_ms}ms RTT={snapshot.rtt_ms}ms", flush=True)
+    except Exception as exc:
+        print(f"[clock] calibration failed; trade timestamps will be ineligible "
+              f"({type(exc).__name__}: {exc})", flush=True)
     stop_at = time.time() + duration if duration else None
     print(f"[start] writing {out.resolve()}")
     print(f"[start] assets={','.join(symbols)} window={MARKET_SECONDS}s "
@@ -740,6 +848,14 @@ async def _run(out, symbols, duration, drain, bucket_sec, max_mb):
     print(f"[start] existing size={writer.bytes / 1e6:.2f}MB")
     tasks = set()
     binance_task = asyncio.create_task(binance_loop(sink, stop_at))
+    async def refresh_clock():
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await asyncio.to_thread(clock_sync.sync)
+            except Exception as exc:
+                print(f"[clock] refresh failed: {type(exc).__name__}: {exc}", flush=True)
+    clock_task = asyncio.create_task(refresh_clock())
     last_started = None
     try:
         while True:
@@ -750,7 +866,7 @@ async def _run(out, symbols, duration, drain, bucket_sec, max_mb):
             if window_ts != last_started:
                 last_started = window_ts
                 task = asyncio.create_task(
-                    record_window(window_ts, symbols, sink, bucket_sec))
+                    record_window(window_ts, symbols, sink, bucket_sec, clock_sync))
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
             wake = window_ts + MARKET_SECONDS + 0.5
@@ -770,10 +886,13 @@ async def _run(out, symbols, duration, drain, bucket_sec, max_mb):
                 await asyncio.gather(*still, return_exceptions=True)
         binance_task.cancel()
         await asyncio.gather(binance_task, return_exceptions=True)
+        clock_task.cancel()
+        await asyncio.gather(clock_task, return_exceptions=True)
         await sink.drain()
         sink_task.cancel()
         await asyncio.gather(sink_task, return_exceptions=True)
         writer.close()
+        clock_sync.close()
         print(f"[stop] rows={writer.rows} size={writer.bytes / 1e6:.2f}MB "
               f"dropped={sink.dropped}")
 
@@ -788,6 +907,20 @@ def record(out, assets="", duration=0.0, drain=45.0, bucket_sec=DEFAULT_BUCKET_S
         asyncio.run(_run(Path(out), symbols, duration, drain, bucket_sec, max_mb))
     except KeyboardInterrupt:
         print("\n[stop] interrupted")
+
+
+def _qualification_counts(markets):
+    """Return qualified market rows and distinct 5-minute windows."""
+    qualified_markets = [
+        entry for entry in markets.values()
+        if (entry.get("quality") or {}).get("qualified") is True
+    ]
+    qualified_windows = {
+        entry.get("meta", {}).get("start_ms")
+        for entry in qualified_markets
+        if entry.get("meta", {}).get("start_ms") is not None
+    }
+    return len(qualified_markets), len(qualified_windows)
 
 
 def verify(path):
@@ -832,17 +965,25 @@ def verify(path):
         ]
         if late:
             tradeable += 1
+    qualified_markets, qualified_windows = _qualification_counts(markets)
     print(f"file          : {target.resolve()}")
     print(f"size          : {target.stat().st_size / 1e6:.2f}MB")
     print(f"rows          : {kinds}")
     print(f"markets parsed: {complete}")
     if complete:
         print(f"resolved      : {resolved} ({resolved / complete:.0%})")
+        print(f"qualified     : {qualified_windows} window(s), {qualified_markets} market(s) passed replay quality checks")
         print(f"avg levels    : {sum(levels) / len(levels):.1f} per book row"
               if levels else "avg levels    : n/a")
         print(f"0.95 sniffable: {tradeable} market(s) printed a trade <= 0.96 "
               f"after t+240s")
-        print(f"replay-ready  : {'YES' if resolved else 'NO (no market_resolved rows)'}")
+        replay_ready = qualified_windows > 0 and resolved > 0
+        reason = (
+            "YES" if replay_ready else
+            "NO (no qualified windows)" if qualified_windows == 0 else
+            "NO (no market_resolved rows)"
+        )
+        print(f"replay-ready  : {reason}")
     return 0 if complete else 2
 
 

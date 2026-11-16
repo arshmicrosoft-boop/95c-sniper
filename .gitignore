@@ -5,4 +5,5 @@ __pycache__/
 *.py[cod]
 data/
 results/
+logs/
 sniper_session.log
